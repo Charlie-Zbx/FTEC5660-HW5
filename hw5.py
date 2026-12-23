@@ -49,56 +49,209 @@ WORKERS = 16        # questions answered at the same time
 # The analyst's first instructions. You may change them, but remember: we
 # grade on another desk, so do not write this desk's house style here.
 INITIAL_INSTRUCTIONS = (
-    "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
+    "Use the annual report to answer the question in the table's units. "
+    "Match the exact row and year headers. Treat parenthesized amounts as negative. "
+    "Keep full precision. Express percentages as numbers (12.5 means 12.5%)."
 )
 
-# The reply format is added after the instructions on every call.
-ANSWER_FORMAT = """
-Reply with JSON only: {"answer": <a number>}
-Give amounts in the units of the table (no $ or commas) and percentages as a
-number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
+# These describe the inputs of a question, without prescribing any calculation.
+FIELDS = {
+    "pair": "a and b = the named row at the first and second requested years, respectively",
+    "ratio": "a and b = the first and second named items respectively, both at the requested year",
+    "share": "a,b = first item at start,end respectively; c,d = second item at start,end respectively",
+}
+MARKER = "\nLearned formulas by question type:\n"
+
+
+def family(question):
+    q = question.lower()
+    for prefix, kind in (("how did", "share"), ("by how much", "by_how_much"),
+                         ("what was the change", "change"), ("what was the growth", "growth"),
+                         ("what was the average", "average"), ("what was the ratio", "ratio")):
+        if q.startswith(prefix):
+            return kind
+    return "other"
+
+
+def layout(kind):
+    return FIELDS.get(kind, FIELDS["pair"])
+
+
+def read_rules(instructions):
+    return parse_json(instructions.partition(MARKER)[2])
+
+
+def render_rules(rules):
+    legend = ["n = elapsed years. Use the default analyst for unlisted types."]
+    for kind in sorted(rules):
+        legend.append(kind + ": " + layout(kind))
+    return INITIAL_INSTRUCTIONS + MARKER + "\n".join(legend) + "\n" + json.dumps(rules, sort_keys=True)
+
+
+def compute(expr, inputs):
+    """Bind numbers to a small arithmetic expression. Only the course calc executes it."""
+    if not isinstance(expr, str) or len(expr) > 150:
+        return None
+    expr = expr.strip().lower().replace("^", "**")
+    if not re.fullmatch(r"(?:abs|[0-9. abcdn()+*/-])+", expr):
+        return None
+    # Bind as floating-point literals. Parentheses preserve negative bases in powers.
+    try:
+        bound = re.sub(r"\b[abcdn]\b", lambda m: f"({float(inputs[m[0]])})", expr)
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return None
+    # Keep constants small in learned expressions and avoid nested integer powers.
+    if re.search(r"\d{12}", expr) or expr.count("**") > 2:
+        return None
+    value = calc(bound)
+    return value if value is not None and abs(value) < float("inf") else None
+
+
+def analyze(llm, instructions, item):
+    question = item["question"]
+    kind = family(question)
+    expr = read_rules(instructions).get(kind)
+    fields = "abcd" if kind == "share" else "ab"
+    schema = {k: "<number>" for k in fields}
+    if not expr:
+        schema["formula"] = "<arithmetic expression using these letters>"
+    years = re.findall(r"\b(?:19|20)\d\d\b", question)
+    gap = int(years[-1]) - int(years[-2]) if len(years) >= 2 else None
+    prompt = (instructions.split(MARKER)[0] + "\nExtract raw input values. " + layout(kind)
+              + ". Follow the question order, even if columns are reversed. Copy printed "
+              "values without currency signs, thousands separators or unit conversion. ")
+    if expr:
+        prompt += f"The desk uses {expr} for {kind}. Python computes it. Return only its raw inputs. "
+    else:
+        prompt += ("Also give your proposed numerical formula using the letters. "
+                   "Use + - * / ** abs() and parentheses. n denotes elapsed years. "
+                   "Do not use % or round(). ")
+    prompt += "Reply with only one JSON object matching " + json.dumps(schema)
+    data = parse_json(ask(llm, prompt, item["report"] + "\n\nQUESTION: " + question))
+    inputs = {k: to_float(data.get(k)) for k in fields}
+    if gap is not None:
+        inputs["n"] = gap
+    result = compute(expr or data.get("formula"), inputs)
+    if result is None:
+        result = to_float(data.get("answer"))
+    return result, inputs
 
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
-    """Answer ONE question with the given instructions; return a number.
+    return analyze(llm, instructions, item)[0]
 
-    ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
-    """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
-                item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+
+def collect(llm, instructions, learn):
+    # Keep the same model observations used for scoring, without a second call.
+    observed = {}
+
+    def trace(model, text, item):
+        value, inputs = analyze(model, text, item)
+        observed[item["id"]] = inputs
+        return value
+
+    accuracy, rows = score(llm, instructions, learn, answer_fn=trace)
+    groups = {}
+    for row in rows:
+        inputs = observed.get(row["id"], {})
+        if inputs and None not in inputs.values():
+            row["inputs"] = inputs
+            groups.setdefault(family(row["question"]), []).append(row)
+    return accuracy, groups
+
+
+def examples(groups, rnd):
+    """Rotate mistakes within each family, retaining successful counterexamples."""
+    blocks = []
+    for kind, rows in sorted(groups.items()):
+        bad = [r for r in rows if not r["correct"]]
+        good = [r for r in rows if r["correct"]]
+        if not bad:
+            continue
+        rng = random.Random(f"{kind}:{rnd}")
+        rng.shuffle(bad)
+        rng.shuffle(good)
+        sample = bad[:5] + good[:3]
+        blocks.append(f"{kind}: {layout(kind)}. Errors: {len(bad)}/{len(rows)}.")
+        for r in sample:
+            blocks.append(f'{r["question"]} | {r["inputs"]} | predicted {r["model_answer"]}'
+                          f' | desk {r["correct_answer"]}')
+    return "\n".join(blocks)
+
+
+OPTIMIZER = """You are editing an analyst's formula sheet using marked work.
+For each listed question type infer the arithmetic convention that explains
+the desk numbers across companies. Contrast errors with successes. Consider
+different units, signs, bases, scales and time conventions. n is the number
+of elapsed years, not a fixed constant. The extracted inputs may contain noise.
+Suggest up to four distinct plausible expressions per listed type, best first.
+Use only the given lower-case variables, small numeric constants, parentheses,
++ - * / ** and abs(). Use ** for powers. No rounding, assignments or examples.
+Return ONLY JSON mapping the exact type names to arrays of expression strings.
+Do not output any explanation, company names, row IDs or data values."""
+
+
+def refine(groups, rules, suggestions):
+    """Use all usable learn rows to test each optimizer hypothesis."""
+    updated = rules.copy()
+    for kind, rows in groups.items():
+        options = suggestions.get(kind, [])
+        if isinstance(options, str):
+            options = [options]
+        if not isinstance(options, list) or len(rows) < 2:
+            continue
+        best_hits = sum(r["correct"] for r in rows)
+        for formula in options[:4]:
+            if not isinstance(formula, str):
+                continue
+            formula = formula.strip().lower().replace("^", "**")
+            if not re.search(r"\b[abcd]\b", formula):
+                continue
+            if any(float(x) > 100 for x in re.findall(r"\d+\.?\d*", formula)):
+                continue
+            hits = sum(is_correct(compute(formula, r["inputs"]), r["correct_answer"]) for r in rows)
+            if hits > best_hits and hits >= 0.6 * len(rows):
+                updated[kind], best_hits = formula, hits
+    return updated
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
             max_rounds: int = MAX_ROUNDS) -> tuple[str, list[dict]]:
-    """Your self-improving loop. Return (best instructions, history).
-
-    ``learn`` and ``check`` are lists of answered questions: each item has
-    "id", "report", "question" and "answer" (the desk's correct number).
-
-    Useful helpers (provided below):
-        score(llm, instructions, items)  -> (accuracy %, rows), one row per
-            question: "id", "question", "report", "model_answer",
-            "correct_answer", "correct" (1 or 0)
-        mistake_text(row)  -> one wrong row as text for the optimizer
-        ask(llm, system, user)  -> the model's reply as text
-
-    Suggested steps (Tutorial 11, Part 3):
-        1. score INITIAL_INSTRUCTIONS on learn and on check
-        2. show some mistakes to llm_creative (your optimizer prompt) and
-           ask for better instructions
-        3. score the new instructions on check; keep them only if better
-        4. repeat up to max_rounds times
-
-    history: one dictionary per round, e.g.
-        {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
-    """
-    ### YOUR CODE HERE
-    history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    start = time.monotonic()
+    best, history, stale = INITIAL_INSTRUCTIONS, [], 0
+    if not learn or not check or max_rounds <= 0:
+        return best, history
+    initial, _ = score(llm, best, check)
+    best_check = initial
+    groups, learn_score = None, 0.0
+    for rnd in range(1, min(max_rounds, MAX_ROUNDS) + 1):
+        needed = (len(learn) if groups is None else 0) + 1 + len(check)
+        if (llm.calls() + needed > MAX_CALLS - 20 or time.monotonic() - start > 18 * 60
+                or best_check >= 99 or stale >= 2):
+            break
+        if groups is None:
+            learn_score, groups = collect(llm, best, learn)
+        data = examples(groups, rnd)
+        if not data:
+            break
+        reply = ask(llm_creative, OPTIMIZER, best + "\n\nMarked learn examples:\n" + data)
+        old = read_rules(best)
+        rules = refine(groups, old, parse_json(reply))
+        proposal = best
+        candidate_score = best_check
+        if old != rules:
+            proposal = render_rules(rules)
+            candidate_score, _ = score(llm, proposal, check)
+        kept = candidate_score >= best_check + 2
+        if kept:
+            best, best_check, groups, stale = proposal, candidate_score, None, 0
+        else:
+            stale += 1
+        history.append(dict(round=rnd, learn_before=learn_score, initial_check=initial, check_score=candidate_score,
+                            kept=kept, best_check=best_check, changed=old != rules,
+                            calls=llm.calls(), instructions=proposal))
+        print(f"Round {rnd}: check={candidate_score:.1f}, kept={kept}, best={best_check:.1f}")
+    return best, history
 
 
 # Everything below is provided. No edits are needed.

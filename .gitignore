@@ -1,6 +1,6 @@
 .env
+.env.*
 .venv/
 __pycache__/
-best_instructions.txt
-history.csv
-results.csv
+*.py[cod]
+Homework 5.pdf
