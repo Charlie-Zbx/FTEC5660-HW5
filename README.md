@@ -2,9 +2,9 @@
 
 ## Homework 5 solution
 
-A single rewrite took check accuracy from **56% to 100%** on the Harbour Equity Research desk. The selected analyst answered **100 of 100** public test questions correctly. The main change was learning which calculation a question calls for while keeping the job of reading the table separate.
+A single rewrite took check accuracy from **57% to 100%** on the Harbour Equity Research desk. The selected analyst answered **99 of 100** public test questions correctly. Its only mistake was reporting a change in share as a fraction when the desk wanted percentage points.
 
-[Implementation](hw5.py) · [Round history](history.csv) · [Learned instructions](best_instructions.txt) · [Test answers](results.csv) · [Reflection](#reflection) · [Run locally](#run-locally)
+[Implementation](hw5.py) · [Round history](history.csv) · [Learned instructions](best_instructions.txt) · [Test answers](results.csv) · [Reflection (PDF)](Reflection.pdf) · [Run locally](#run-locally)
 
 ### Task 1 and Task 2 · Design and evidence
 
@@ -12,60 +12,112 @@ A single rewrite took check accuracy from **56% to 100%** on the Harbour Equity 
 
 ![Flow from reading a table through type-specific formula proposals, replay, check selection and final test.](figures/method.png)
 
-I start by scoring the general instructions on `check`. On `learn`, the analyst returns the raw cells and, for a type with no learned rule, its own formula in a single JSON reply. Python binds the numbers to the formula and calls the supplied `calc()`. For each type with an error, I show the optimizer up to five mistakes and three correct examples with the question, extracted values, prediction and desk answer. I ask it to infer up to four formulas per type, paying attention to signs, units, bases and elapsed years. Each formula is tried on **all usable learn rows of its type** using the saved values. A formula must improve the number correct and fit at least 60% of those rows, with at least two rows available. I combine the best qualifying changes into one instruction and keep it only if it gains at least two percentage points on the full check set. Otherwise I keep the old instruction and resample the evidence.
+I start by scoring the general instructions on `check`. On `learn`, the analyst returns the raw cells and, for a type with no learned rule, its own formula in a single JSON reply. Python binds the numbers to the formula and calls the supplied `calc()`. For each type with an error, I show the optimizer up to five mistakes and three correct examples with the question, extracted values, prediction and desk answer. I ask it to infer up to four formulas per type, paying attention to signs, units, bases and elapsed years. Each formula is tried on **all usable learn rows of its type** using the saved values. A formula must improve the number correct and fit at least 60% of those rows, with at least two rows available. I combine the best qualifying changes into one instruction and keep it only if it gains at least two percentage points on the full check set. If the candidate misses this margin, I keep the previous version and resample within each type.
 
-An accepted rewrite triggers a fresh learn pass if another round is needed. The loop stops at 99% check accuracy, after two rounds without an accepted change, when there is no usable error left, or after five rounds. Before starting a round it checks elapsed time and reserves enough calls for the round plus a 20-call buffer. It starts no new round beyond 18 minutes. Check answers determine acceptance only. Test examples never enter the optimizer.
+After an accepted rewrite, I score learn again if another round is needed. An unusable reply or a proposal that fails on learn consumes a round but skips check. Its check score stays blank. I stop after **two evaluated rewrites in a row fail the margin**, at 99% check accuracy, after five attempts, or when no usable errors remain. The loop reserves 20 calls beyond the projected round cost and checks an 18-minute time budget before starting each new stage after the initial check. The runner evaluates the selected instructions on test only after learning ends.
+
+<details>
+<summary>Full optimizer prompt and input format</summary>
+
+The system message for `llm_creative` is reproduced from [hw5.py](hw5.py).
+
+```text
+You are editing an analyst's formula sheet using marked work.
+For each listed question type infer the arithmetic convention that explains
+the desk numbers across companies. Contrast errors with successes. Consider
+different units, signs, bases, scales and time conventions. n is the number
+of elapsed years, not a fixed constant. The extracted inputs may contain noise.
+Suggest up to four distinct plausible expressions per listed type, best first.
+Use only the given lower-case variables, small numeric constants, parentheses,
++ - * / ** and abs(). Use ** for powers. No rounding, assignments or examples.
+Return ONLY JSON mapping the exact type names to arrays of expression strings.
+Do not output any explanation, company names, row IDs or data values.
+```
+
+The user message contains the current instructions and the sampled examples. Each group identifies the question type, variable meanings and error count. The individual rows follow this format.
+
+```text
+<question> | <extracted inputs> | predicted <model answer> | desk <reference answer>
+```
+
+If the previous reply contained no usable expression, the next request adds this reminder.
+
+```text
+The previous reply had no usable expression. Return a JSON object with the listed type names as keys and arrays of formula strings as values.
+```
+
+</details>
 
 #### Public run
 
-![The initial check score was 56%, the first rewrite reached 100% and was kept. The final public test score was 100 out of 100.](figures/accuracy.png)
+![The initial check score was 57%, the first rewrite reached 100% and was kept. The final public test score was 99 out of 100.](figures/accuracy.png)
 
 | Stage | Correct | Accuracy | Decision |
 | --- | ---: | ---: | --- |
-| Initial check | 56/100 | 56% | Establish the reference score |
-| Learn before round 1 | 44/80 | 55% | Gather examples |
+| Initial check | 57/100 | 57% | Establish the reference score |
+| Learn before round 1 | 47/80 | 58.75% | Gather examples |
 | Round 1 check | 100/100 | 100% | Keep and stop |
-| Final test | 100/100 | 100% | Report only |
+| Final test | 99/100 | 99% | Report only |
 
-The clean-clone run took **1.6 minutes**. The improvement loop made **281 calls** (100 initial check, 80 learn, one optimizer, 100 candidate check). The runner used a separate 100 calls for testing. [Run log](evidence/public-run.txt) · [History](history.csv) · [Results](results.csv)
+The clean-clone run took **1.5 minutes**. The improvement loop made **281 calls** (100 initial check, 80 learn, one optimizer, 100 candidate check). The runner used a separate 100 calls for testing. [Run log](evidence/public-run.txt) · [History](history.csv) · [Results](results.csv)
 
-The public test covered all six families. The analyst got 25/25 change, 20/20 growth, 20/20 share, 15/15 “by how much,” 10/10 average and 10/10 ratio questions right. These are results for one public desk. They cannot establish accuracy on an unseen desk.
+The public test covered all six families. The analyst got 25/25 change, 20/20 growth, 19/20 share, 15/15 “by how much,” 10/10 average and 10/10 ratio questions right. These are results for one public desk. They cannot establish accuracy on an unseen desk.
 
 #### What the analyst learned
 
-The [final instruction](best_instructions.txt) contains three formula entries. Here, `a` and `b` are the earlier and later values of the first item, `c` and `d` are the corresponding totals, and `n` is the difference between the years.
+The [final instruction](best_instructions.txt) stores two learned formulas. Here, `a` and `b` are the earlier and later values of the named item, and `n` is the difference between the years.
 
-| Wording | Formula in the saved instruction | Interpretation |
+| Question type | Saved formula | Interpretation |
 | --- | --- | --- |
-| Change | `((b-a)/a)*100` | Signed percentage change relative to the starting value. |
-| Growth | `(((b/a)**(1/n))-1)*100` | Compound annual growth over the elapsed years. |
-| Share | `((b/d)-(a/c))*100` | Later share minus earlier share, in percentage points. |
+| Change | `((b-a)/a)*100` | Signed percentage change relative to the earlier value. |
+| Growth | `((b/a)**(1/n)-1)*100` | Compound annual growth over the elapsed years, in percent. |
+| Share | No saved rule | The model supplies a formula for each question. |
+| Average | No saved rule | The model supplies a formula for each question. |
+| Ratio | No saved rule | The model supplies a formula for each question. |
+| By how much | No saved rule | The model supplies a formula for each question. |
 
-For example, on **T100**, drydocking fell from 119,303 out of 1,359,418 to 52,331 out of 1,369,567. The learned rule yields −4.955046 percentage points, matching the desk’s −4.955. It uses the appropriate total for each year and retains the negative sign. None of the three learned expressions rounds intermediate values.
+On **T100**, drydocking fell from 119,303 out of 1,359,418 to 52,331 out of 1,369,567. The analyst used each year’s own denominator and returned −4.955046 percentage points, matching the desk’s −4.955. On **T003**, interest income fell from 1,826 to 1,737. Here the expected answer was the magnitude, 89. The sign depends on how the question is phrased.
 
-The other three families still use the model’s default formula. For instance, on **T003**, interest income fell from 1,826 to 1,737. The model correctly gave the size of the decrease, 89. There is no explicit rule for this in the saved instruction, so another model response could still choose a signed difference. Also, both learned percentage formulas require a nonzero starting value. The public score does not tell us how a desk would report growth from zero.
+Both saved formulas preserved the sign and intermediate precision on all 45 change and growth questions. They divide by the starting value, so a zero base remains a limitation. The four other types still depend on a formula generated for each question. The one test error came from this group.
+
+#### Adapting to different reporting conventions
+
+Before the official run, I started the same program from its general instruction on the **80 learn and 100 check questions with alternative targets**. I kept the real tables and wording, but scored change by the magnitude in table units, growth by the total percentage, share by the relative percentage change in the fraction, “by how much” by the signed difference, and ratios as percentages. The average rule stayed the same.
+
+The alternative check score rose from **49/100 to 100/100**. For example, the optimizer learned `abs(b-a)` for change on that desk. The original public run learned a percentage formula. This comparison tests adaptation when conventions change on familiar tables. It does not measure generalization to new reports. No test rows entered this experiment. [Alternative history](evidence/alternative-history.csv) · [Paired check answers](evidence/alternative-check.csv)
 
 #### Error analysis
 
-There was **no incorrect row** in [the submitted test results](results.csv). A separate replay with the same frozen instruction reproduced all 100 numeric answers. One residual numerical issue is visible on **T078**. The decrease from 10.8 to 7.2 is exactly 3.6, but the program saved `3.6000000000000005`. Binary floating-point subtraction introduces that tiny discrepancy. It passes the grading tolerance. I would format the displayed number separately while retaining full precision for scoring.
+**T021 was the only error in the [submitted results](results.csv).** The question asks how software delivery, support and maintenance changed as a share of total stock-based compensation expense.
 
-To isolate a genuine interpretation error, I also ran the **initial** analyst on [three test questions after selection](evidence/initial-diagnostic.csv). On **T084**, the tax benefit increased from 7,687 in 2017 to 10,321 in 2019. The initial analyst returned **34.2656%**, the cumulative growth. The desk expected **15.8731%** per year. The learned instruction takes the square root of the two-year growth factor before subtracting one and converting to a percentage. This fixed the error in the submitted run. Neither diagnostic changed the code, instructions or official results.
+| Year | Expense / total | Share |
+| --- | --- | ---: |
+| 2017 | 2,879 / 39,465 | 7.2951% |
+| 2018 | 2,184 / 39,331 | 5.5529% |
 
-<a id="reflection"></a>
+The answer, **−0.017421998**, matches the difference between the two fractions. The desk expected the change in percentage points, **−1.7422**. The sign is right and the scale is off by a factor of 100. Rounding cannot explain that difference. The saved instructions contain no share rule, so the analyst had to choose the unit again on every share question. It chose the right scale on 19 of 20. One limitation of learning from errors is that a type answered perfectly on learn supplies no examples to the optimizer. A future experiment could test whether inferring a rule from consistent successes also reduces this kind of error.
 
-### Task 3 · My guidelines for working with AI
+**A real error before learning.** With the code and final instructions already fixed, I ran the initial analyst separately on [three examples](evidence/initial-diagnostic.csv). On **T084**, the tax benefit rose from 7,687 in 2017 to 10,321 in 2019. The initial analyst answered **34.2656%**, the cumulative growth. The desk wanted **15.8731% per year**. Taking the square root of the two-year growth factor before subtracting one and converting to a percentage fixed the error. The final analyst got T084 right.
 
-**Decide what counts as success before asking for help.** One word in this assignment, “change,” can reasonably mean either an amount or a percentage. If I ask an AI for a convincing explanation, it can give me one for either answer. I need to establish who will use the answer, what convention they follow, and what evidence would settle the question. In this project, a useful rule had to explain several marked examples and improve the score on a separate set of reports.
+**Column order check.** With the final instructions frozen, I reversed the year headings and all corresponding values together, preserving the row names and notes. Reversing twice restored each original report exactly. The analyst scored **100/100** on the [reordered inputs](evidence/reversed-columns.csv), including the correct scale on T021. This second observation cannot distinguish a layout effect from response variability. I kept the original **99/100** as the reported test score. Neither diagnostic fed back into learning or selection.
 
-**Keep a record of what went wrong.** An early version of the loop taught me why an overall score is a poor substitute for looking at individual answers. Its [first rewrite](evidence/early-rewrite.csv) raised check accuracy from 56% to 65%. It fixed 44 mistakes but broke 35 previously correct answers, including all 15 questions about the size of an increase or decrease. The optimizer had generalized a percentage rule beyond the questions that supported it. I would now ask for both a gain and a loss when reviewing any model change. Which cases did it fix, and which cases did it break?
+### Task 3 · Reflection on human–AI collaboration
 
-**Practise the skill I am delegating.** Before I read a generated formula, I can pick one row, mark the two year columns and estimate the sign and size of the answer. Then I can ask the model to propose a different interpretation. This takes a minute and gives me an independent point of comparison. For a research idea, I would do something similar by writing down a prediction and one result that would change my mind before looking at the experiment.
+[Download the one-page reflection (PDF)](Reflection.pdf) · [Early experiment data](evidence/early-rewrite.csv)
 
-**Keep consequential choices in human hands.** An analyst should be able to inspect the inputs, question the convention and reject a recommendation. If a number is going into a client report, I would check the original table and confirm the intended unit with the recipient when the examples are ambiguous. A high historical score cannot tell me whether a client has just changed their reporting policy.
+#### What a higher score can hide
 
-The habit I want to take from building agents is the willingness to revise a decision without losing the reasoning behind it. A rejected formula is useful evidence. Saving the earlier version makes it easier to admit that a promising change failed, recover what worked, and try a more precise idea.
+An early rewrite of my analyst’s instructions raised its score from 56 to 65 out of 100. The headline result looked promising. Question C003 made me reconsider what I was rewarding.
 
-*AI assistance was used for implementation, testing, figures and writing, including this reflection.*
+**Ask what the number means.** The weighted average share count had fallen from 20,721 to 17,424, in thousands. Asked how much it fell, the analyst first gave the expected answer of 3,297 in the table’s units. After the rewrite, it gave −15.91%. Both figures describe the same event. Only one fits the reader’s request. Before I delegate a calculation, I want to agree on the unit, time period and intended decision with the person who will use it.
+
+**Check what the rewrite broke.** That early rewrite corrected 44 answers and spoiled 35, including every question phrased “by how much.” A gain of nine hid a systematic failure. This is why I now want a comparison that shows both directions of change. I can ask AI to group the errors, then check one example from each group myself before accepting its explanation.
+
+**Make a prediction before asking AI.** When I compare two versions of a research agent, I find it easy to explain a result once I know which version won. A better habit is to write down a prediction and one observation that would change my mind. For example, if I think an agent learned from its mistakes, I would give a second agent the same time and tools without the feedback. I can then ask AI to suggest a competing explanation. Making the first prediction myself gives me practice in forming a judgment, even when the model has a better idea.
+
+**Keep the decision reversible.** For a financial report, I would give the reviewer the source cells, the formula and the previous answer. If the convention is unclear, the reviewer should be able to pause publication and ask the client. In my own work, keeping the earlier version makes it easier to admit when a change failed. I want to become quicker to revise my view and more precise about the evidence that changed it.
+
+*AI assisted with implementation, testing, figures and writing, including this reflection.*
 
 ### Run locally
 
@@ -79,8 +131,11 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 # On macOS or Linux use source .venv/bin/activate instead
 python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
 python hw5.py --desk public_desk
 ```
+
+The eight offline regression tests use synthetic replies. They cover recovery from two malformed responses, the round and call limits, clock checks, validation rejection and formula parsing.
 
 The script writes `best_instructions.txt`, `history.csv` and `results.csv` in the current directory. The optimizer samples at temperature 0.8, so reruns may produce different instructions. The submitted run used Python 3.12.4, `langchain-core` 1.9.6 and `langchain-deepseek` 1.2.1 with the course model `deepseek-v4-flash`.
 

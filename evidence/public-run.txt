@@ -1,5 +1,5 @@
 Desk: Harbour Equity Research  learn 80, check 100, test 100
-Round 1: check=100.0, kept=True, best=100.0
-improve(): 281 model calls, 187,804 / 91,342 tokens
-Wrote best_instructions.txt, history.csv, results.csv (1.6 min).
-Test score: 100/100 (100.0%)
+Round 1: check=100.0, status=kept, best=100.0
+improve(): 281 model calls, 187,835 / 93,851 tokens
+Wrote best_instructions.txt, history.csv, results.csv (1.5 min).
+Test score: 99/100 (99.0%)
