@@ -1,0 +1,8 @@
+best_check,calls,changed,check_score,initial_check,kept,learn_before,round,instructions
+100.0,281,True,100.0,56.0,True,55.0,1,"Use the annual report to answer the question in the table's units. Match the exact row and year headers. Treat parenthesized amounts as negative. Keep full precision. Express percentages as numbers (12.5 means 12.5%).
+Learned formulas by question type:
+n = elapsed years. Use the default analyst for unlisted types.
+change: a and b = the named row at the first and second requested years, respectively
+growth: a and b = the named row at the first and second requested years, respectively
+share: a,b = first item at start,end respectively; c,d = second item at start,end respectively
+{""change"": ""((b-a)/a)*100"", ""growth"": ""(((b/a)**(1/n))-1)*100"", ""share"": ""((b/d)-(a/c))*100""}"
