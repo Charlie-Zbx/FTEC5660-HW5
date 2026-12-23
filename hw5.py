@@ -88,22 +88,38 @@ def render_rules(rules):
     return INITIAL_INSTRUCTIONS + MARKER + "\n".join(legend) + "\n" + json.dumps(rules, sort_keys=True)
 
 
-def compute(expr, inputs):
-    """Bind numbers to a small arithmetic expression. Only the course calc executes it."""
+def normalize(expr):
+    """Normalize equivalent notation, without guessing the scale of a percent sign."""
     if not isinstance(expr, str) or len(expr) > 150:
         return None
-    expr = expr.strip().lower().replace("^", "**")
+    symbols = str.maketrans({"×": "*", "·": "*", "÷": "/", "−": "-", "^": "**"})
+    expr = expr.strip().lower().translate(symbols)
     if not re.fullmatch(r"(?:abs|[0-9. abcdn()+*/-])+", expr):
+        return None
+    if re.search(r"\d{12}", expr) or expr.count("**") > 2:
+        return None
+    return expr
+
+
+def compute(expr, inputs):
+    """Bind numbers to a small arithmetic expression. Only the course calc executes it."""
+    expr = normalize(expr)
+    if not expr:
         return None
     # Bind as floating-point literals. Parentheses preserve negative bases in powers.
     try:
         bound = re.sub(r"\b[abcdn]\b", lambda m: f"({float(inputs[m[0]])})", expr)
     except (KeyError, ValueError, TypeError, OverflowError):
         return None
-    # Keep constants small in learned expressions and avoid nested integer powers.
-    if re.search(r"\d{12}", expr) or expr.count("**") > 2:
-        return None
     value = calc(bound)
+    return value if value is not None and abs(value) < float("inf") else None
+
+
+def finite_number(raw):
+    try:
+        value = to_float(raw)
+    except OverflowError:
+        return None
     return value if value is not None and abs(value) < float("inf") else None
 
 
@@ -128,12 +144,12 @@ def analyze(llm, instructions, item):
                    "Do not use % or round(). ")
     prompt += "Reply with only one JSON object matching " + json.dumps(schema)
     data = parse_json(ask(llm, prompt, item["report"] + "\n\nQUESTION: " + question))
-    inputs = {k: to_float(data.get(k)) for k in fields}
+    inputs = {k: finite_number(data.get(k)) for k in fields}
     if gap is not None:
         inputs["n"] = gap
     result = compute(expr or data.get("formula"), inputs)
     if result is None:
-        result = to_float(data.get("answer"))
+        result = finite_number(data.get("answer"))
     return result, inputs
 
 
@@ -194,25 +210,30 @@ Do not output any explanation, company names, row IDs or data values."""
 def refine(groups, rules, suggestions):
     """Use all usable learn rows to test each optimizer hypothesis."""
     updated = rules.copy()
+    usable = 0
     for kind, rows in groups.items():
         options = suggestions.get(kind, [])
+        if isinstance(options, dict):
+            options = options.get("formulas", options.get("formula", []))
         if isinstance(options, str):
             options = [options]
         if not isinstance(options, list) or len(rows) < 2:
             continue
         best_hits = sum(r["correct"] for r in rows)
         for formula in options[:4]:
-            if not isinstance(formula, str):
-                continue
-            formula = formula.strip().lower().replace("^", "**")
-            if not re.search(r"\b[abcd]\b", formula):
+            formula = normalize(formula)
+            if not formula or not re.search(r"\b[abcd]\b", formula):
                 continue
             if any(float(x) > 100 for x in re.findall(r"\d+\.?\d*", formula)):
                 continue
-            hits = sum(is_correct(compute(formula, r["inputs"]), r["correct_answer"]) for r in rows)
+            values = [compute(formula, r["inputs"]) for r in rows]
+            if all(value is None for value in values):
+                continue
+            usable += 1
+            hits = sum(is_correct(v, r["correct_answer"]) for v, r in zip(values, rows))
             if hits > best_hits and hits >= 0.6 * len(rows):
                 updated[kind], best_hits = formula, hits
-    return updated
+    return updated, usable
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
@@ -221,36 +242,49 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
     best, history, stale = INITIAL_INSTRUCTIONS, [], 0
     if not learn or not check or max_rounds <= 0:
         return best, history
+    deadline = start + 18 * 60
+    if llm.calls() + len(check) > MAX_CALLS - 20:
+        return best, history
     initial, _ = score(llm, best, check)
     best_check = initial
     groups, learn_score = None, 0.0
     for rnd in range(1, min(max_rounds, MAX_ROUNDS) + 1):
         needed = (len(learn) if groups is None else 0) + 1 + len(check)
-        if (llm.calls() + needed > MAX_CALLS - 20 or time.monotonic() - start > 18 * 60
+        if (llm.calls() + needed > MAX_CALLS - 20 or time.monotonic() >= deadline
                 or best_check >= 99 or stale >= 2):
             break
         if groups is None:
             learn_score, groups = collect(llm, best, learn)
         data = examples(groups, rnd)
-        if not data:
+        if not data or time.monotonic() >= deadline:
             break
-        reply = ask(llm_creative, OPTIMIZER, best + "\n\nMarked learn examples:\n" + data)
+        prompt = best + "\n\nMarked learn examples:\n" + data
+        if history and history[-1]["status"] == "unusable":
+            prompt += ("\nThe previous reply had no usable expression. Return a JSON object "
+                       "with the listed type names as keys and arrays of formula strings as values.")
+        reply = ask(llm_creative, OPTIMIZER, prompt)
         old = read_rules(best)
-        rules = refine(groups, old, parse_json(reply))
-        proposal = best
-        candidate_score = best_check
+        rules, usable = refine(groups, old, parse_json(reply))
+        proposal, candidate_score = best, None
+        status = "no_learn_gain" if usable else "unusable"
         if old != rules:
             proposal = render_rules(rules)
-            candidate_score, _ = score(llm, proposal, check)
-        kept = candidate_score >= best_check + 2
-        if kept:
-            best, best_check, groups, stale = proposal, candidate_score, None, 0
-        else:
-            stale += 1
-        history.append(dict(round=rnd, learn_before=learn_score, initial_check=initial, check_score=candidate_score,
-                            kept=kept, best_check=best_check, changed=old != rules,
+            if time.monotonic() >= deadline:
+                status = "time_limit"
+            else:
+                candidate_score, _ = score(llm, proposal, check)
+                if candidate_score >= best_check + 2:
+                    best, best_check, groups, stale = proposal, candidate_score, None, 0
+                    status = "kept"
+                else:
+                    stale += 1
+                    status = "rejected"
+        # Only measured rejections count toward patience. Every attempt uses a round.
+        history.append(dict(round=rnd, learn_before=learn_score, initial_check=initial,
+                            check_score=candidate_score, kept=status == "kept", status=status,
+                            best_check=best_check, changed=old != rules, usable=usable,
                             calls=llm.calls(), instructions=proposal))
-        print(f"Round {rnd}: check={candidate_score:.1f}, kept={kept}, best={best_check:.1f}")
+        print(f"Round {rnd}: check={candidate_score}, status={status}, best={best_check:.1f}")
     return best, history
 
 
